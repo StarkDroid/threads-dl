@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Download videos (and images) from Threads posts in the highest quality served.
+"""Download videos (and images) from Threads and X (Twitter) posts.
 
-The <video> tag on a Threads page plays a downscaled progressive MP4, often
+Threads: the <video> tag on a post plays a downscaled progressive MP4, often
 360p, while the page also embeds a DASH manifest with much better renditions -
 usually up to the original upload resolution. This tool reads that manifest and
 takes the top rendition instead of whatever the player picked.
 
+X: the public embed payload lists MP4 renditions up to the original upload
+(plus HLS as a fallback), so the highest-bitrate MP4 is selected. Photos are
+fetched at original size with --images.
+
 Threads ships VP9, which QuickTime and Safari cannot open, so output is
 re-encoded to H.264 at CRF 15 by default (visually lossless; use --copy to keep
-the original VP9 bitstream for VLC/IINA).
+the original VP9 bitstream for VLC/IINA). X videos are already H.264 and are
+saved as-is unless a trim or --h264 asks for an encode.
 
-Pure standard library. ffmpeg is optional but recommended: it muxes split audio
-and handles the H.264 conversion.
+Pure standard library. ffmpeg is optional but recommended: it muxes split audio,
+handles the H.264 conversion, and downloads HLS-only X videos.
 
 Usage:
     threads-dl https://www.threads.com/share/FFTcRYbBm
+    threads-dl https://x.com/user/status/1234567890
     threads-dl URL1 URL2 URL3 -o ~/Videos          # several posts in one run
     threads-dl -f links.txt -o ~/Videos            # one link per line
     pbpaste | threads-dl -f -                      # links from the clipboard
@@ -45,7 +51,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -112,8 +118,32 @@ def fetch(url: str, ua: str = DESKTOP_UA, extra: dict | None = None,
     raise RuntimeError(f"request failed: {url} ({last})")
 
 
+def is_x_url(url: str) -> bool:
+    """Whether a URL points at x.com or twitter.com."""
+    return bool(re.match(r"https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/", url, re.I))
+
+
+def x_status_id(url: str) -> str | None:
+    """The numeric post id from an x.com/twitter.com /status/ URL."""
+    match = re.search(r"/(?:status|statuses)/(\d+)", url)
+    return match.group(1) if match else None
+
+
+def post_identity(url: str) -> str:
+    """A stable key used to dedupe links before downloading."""
+    tweet_id = x_status_id(url)
+    if tweet_id:
+        return f"x:{tweet_id}"
+    code = re.search(r"/(?:post|share)/([A-Za-z0-9_-]+)", url)
+    if code:
+        return f"threads:{code.group(1)}"
+    return f"url:{url}"
+
+
 def resolve_post_url(url: str, cookie_header: str | None) -> str:
     """Turn a /share/XXXX link into the canonical /@user/post/CODE URL."""
+    if is_x_url(url):
+        return url.split("?")[0]
     extra = {"Cookie": cookie_header} if cookie_header else None
     if "/share/" not in url:
         return url
@@ -249,7 +279,8 @@ def best_rendition(rends: list[dict], max_height: int | None, by_bandwidth=False
 
 def has_video(item: dict) -> bool:
     """Whether a carousel item carries playable video."""
-    return bool(item.get("video_versions") or item.get("video_dash_manifest"))
+    return bool(item.get("video_versions") or item.get("video_dash_manifest")
+                or item.get("hls_url"))
 
 
 def video_indexes(items: list[dict], selection: set[int] | None = None) -> list[int]:
@@ -277,6 +308,109 @@ def best_image(item: dict) -> dict | None:
     return max(cands, key=lambda c: (c.get("width", 0) * c.get("height", 0)))
 
 
+def x_variant_dims(url: str, original: dict | None = None) -> tuple[int, int]:
+    """Width/height from a video.twimg.com path, e.g. .../vid/avc1/1280x720/x.mp4."""
+    match = re.search(r"/(\d+)x(\d+)/", url)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    original = original or {}
+    return int(original.get("width") or 0), int(original.get("height") or 0)
+
+
+def x_image_url(url: str) -> str:
+    """Ask pbs.twimg.com for the original-size photo."""
+    if re.search(r"[?&]name=", url):
+        return re.sub(r"([?&])name=[^&]*", r"\1name=orig", url)
+    return url + ("&" if "?" in url else "?") + "name=orig"
+
+
+def x_media_items(tweet: dict) -> list[dict]:
+    """Normalize syndication mediaDetails/photos into the internal item shape."""
+    items: list[dict] = []
+    for media in tweet.get("mediaDetails") or []:
+        availability = (media.get("ext_media_availability") or {}).get("status")
+        if availability not in (None, "Available"):
+            continue
+        kind = media.get("type")
+        original = media.get("original_info") or {}
+        if kind in ("video", "animated_gif"):
+            info = media.get("video_info") or {}
+            variants = []
+            hls_url = None
+            for variant in info.get("variants") or []:
+                ctype = variant.get("content_type") or variant.get("type") or ""
+                url = variant.get("url") or variant.get("src")
+                if not url:
+                    continue
+                if "mpegurl" in ctype.lower():
+                    hls_url = hls_url or url
+                    continue
+                width, height = x_variant_dims(url, original)
+                variants.append({
+                    "url": url,
+                    "width": width,
+                    "height": height,
+                    "bandwidth": int(variant.get("bitrate") or 0),
+                    "codec": "avc1",
+                    "size": 0,
+                })
+            if not variants and not hls_url:
+                continue
+            items.append({
+                "pk": media.get("id_str") or media.get("media_url_https")
+                      or str(len(items)),
+                "type": kind,
+                "video_versions": variants,
+                "hls_url": hls_url,
+                "original_width": int(original.get("width") or 0),
+                "original_height": int(original.get("height") or 0),
+            })
+        elif kind == "photo":
+            url = media.get("media_url_https") or media.get("url")
+            if not url:
+                continue
+            items.append({
+                "pk": media.get("id_str") or url,
+                "image_versions2": {"candidates": [{
+                    "url": x_image_url(url),
+                    "width": int(original.get("width") or 0),
+                    "height": int(original.get("height") or 0),
+                }]},
+            })
+
+    if not items:
+        for photo in tweet.get("photos") or []:
+            url = photo.get("url")
+            if not url:
+                continue
+            items.append({
+                "pk": url,
+                "image_versions2": {"candidates": [{
+                    "url": x_image_url(url),
+                    "width": int(photo.get("width") or 0),
+                    "height": int(photo.get("height") or 0),
+                }]},
+            })
+    return items
+
+
+def fetch_x_post(tweet_id: str, cookie_header: str | None) -> dict:
+    """Read a public X post from the embed syndication endpoint."""
+    extra = {"Accept": "application/json", "Referer": "https://x.com/"}
+    if cookie_header:
+        extra["Cookie"] = cookie_header
+    url = ("https://cdn.syndication.twimg.com/tweet-result"
+           f"?id={tweet_id}&lang=en&token=0")
+    _, body = fetch(url, ua=DESKTOP_UA, extra=extra)
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        raise PostError("X returned unreadable data")
+    if not isinstance(data, dict) or not data.get("id_str"):
+        raise PostError("X post not found (deleted, private, or rate-limited)")
+    return data
+
+
 # --------------------------------------------------------------------------- #
 # downloading
 # --------------------------------------------------------------------------- #
@@ -288,10 +422,11 @@ def human(n: float) -> str:
     return f"{n:.1f} GB"
 
 
-def download(url: str, dest: str, label: str = "", cookie_header: str | None = None) -> str:
+def download(url: str, dest: str, label: str = "", cookie_header: str | None = None,
+             referer: str = "https://www.threads.com/") -> str:
     part = dest + ".part"
     have = os.path.getsize(part) if os.path.exists(part) else 0
-    extra = {"Referer": "https://www.threads.com/"}
+    extra = {"Referer": referer}
     if cookie_header:
         extra["Cookie"] = cookie_header
     if have:
@@ -341,6 +476,20 @@ def run(cmd: list[str]) -> None:
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr.decode(errors="replace")[-800:] + "\n")
         raise SystemExit(f"command failed: {' '.join(cmd[:3])} ...")
+
+
+def download_hls(url: str, dest: str, label: str = "") -> str:
+    """Fetch an HLS playlist with ffmpeg (used when X offers no direct MP4)."""
+    if not shutil.which("ffmpeg"):
+        raise PostError(
+            "this X video is HLS-only and needs ffmpeg on PATH"
+        )
+    sys.stderr.write(f"    {label} downloading HLS...\n")
+    part = dest + ".part.mp4"
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", url,
+         "-c", "copy", "-movflags", "+faststart", part])
+    os.replace(part, dest)
+    return dest
 
 
 def mux(video: str, audio: str | None, out: str) -> str:
@@ -409,6 +558,39 @@ def strip_audio(src: str, out: str, delete_src: bool = True,
     """Drop the audio track from a muxed MP4 without re-encoding the video."""
     return remux(src, out, start=start, end=end, drop_audio=True,
                  delete_src=delete_src)
+
+
+def _replace_file(produced: str, final: str) -> None:
+    if produced != final and os.path.exists(produced):
+        os.replace(produced, final)
+
+
+def finish_video(path: str, args, trim_requested: bool, has_audio: bool,
+                 force_h264: bool = False) -> None:
+    """Apply trim / audio removal / optional H.264 encode to a file in place."""
+    if force_h264 or args.h264:
+        print("    encoding H.264 (QuickTime-compatible)...")
+        produced = transcode_h264(path, path + ".tmp.mp4", crf=args.crf,
+                                  preset=args.preset,
+                                  keep_audio=not args.no_audio,
+                                  start=args.start, end=args.end)
+        _replace_file(produced, path)
+    elif trim_requested:
+        if args.copy:
+            print("    trimming (stream copy, cuts land on keyframes)...")
+            produced = remux(path, path + ".tmp.mp4", start=args.start,
+                             end=args.end, drop_audio=args.no_audio)
+        else:
+            print("    trimming...")
+            produced = transcode_h264(path, path + ".tmp.mp4", crf=args.crf,
+                                      preset=args.preset,
+                                      keep_audio=not args.no_audio,
+                                      start=args.start, end=args.end)
+        _replace_file(produced, path)
+    elif args.no_audio and has_audio:
+        print("    stripping audio...")
+        produced = strip_audio(path, path + ".tmp.mp4")
+        _replace_file(produced, path)
 
 
 # --------------------------------------------------------------------------- #
@@ -534,6 +716,42 @@ def output_base(name: str) -> str:
     return stem
 
 
+def announce_items(items: list[dict], args, label: str) -> tuple[set[int], bool]:
+    """Print the post summary and return (chosen video indexes, trim requested)."""
+    n_video = len(video_indexes(items))
+    n_image = sum(1 for it in items
+                  if not has_video(it) and it.get("image_versions2"))
+    print(f"  post: {label} - {len(items)} item(s): "
+          f"{n_video} video, {n_image} image")
+
+    chosen = set(video_indexes(items, args.video))
+    if args.video and not chosen:
+        available = ", ".join(str(i) for i in video_indexes(items)) or "none"
+        print(f"  ! --video matched no video here (videos: {available})")
+    elif args.video and not args.list:
+        print(f"  selected video(s): {', '.join(str(i) for i in sorted(chosen))}")
+
+    trim_requested = args.start is not None or args.end is not None
+    if trim_requested and not args.list:
+        end_label = fmt_timestamp(args.end) if args.end is not None else "end"
+        print(f"  trim: {fmt_timestamp(args.start or 0.0)} - {end_label}")
+    return chosen, trim_requested
+
+
+def output_stem(args, username: str, shortcode: str, idx: int, dims: str,
+                chosen: set[int], trim_requested: bool) -> str:
+    """The filename stem for one downloaded item."""
+    if args.name:
+        base = args.name
+        if len(chosen) > 1:
+            base = f"{base}_{idx:02d}"
+        return base
+    base = f"{username}_{shortcode}_{idx:02d}_{dims}"
+    if trim_requested:
+        base += trim_suffix(args.start, args.end)
+    return base
+
+
 def _name_arg(name: str) -> str:
     try:
         return output_base(name)
@@ -567,9 +785,9 @@ def collect_urls(args) -> list[str]:
         if not url:
             continue
         if not url.startswith("http"):
-            url = "https://" + url if "threads." in url else url
-        code = re.search(r"/(?:post|share)/([A-Za-z0-9_-]+)", url)
-        key = code.group(1) if code else url
+            if re.search(r"(?:^|\.)(?:threads|x|twitter)\.com/", url, re.I):
+                url = "https://" + url
+        key = post_identity(url)
         if key in seen:
             continue
         seen.add(key)
@@ -577,8 +795,8 @@ def collect_urls(args) -> list[str]:
     return urls
 
 
-def process_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
-    """Download one post. Returns (saved, skipped)."""
+def process_threads_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
+    """Download one Threads post. Returns (saved, skipped)."""
     print(f"-> {url}")
     page_url = resolve_post_url(url, cookie_header)
     code_match = re.search(r"/post/([A-Za-z0-9_-]+)", page_url)
@@ -595,23 +813,8 @@ def process_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
     media = find_media(blocks, shortcode)
     items = media.get("carousel_media") or [media]
 
-    n_video = len(video_indexes(items))
-    n_image = sum(1 for it in items
-                  if not has_video(it) and it.get("image_versions2"))
-    print(f"  post: {media.get('code') or shortcode} - {len(items)} item(s): "
-          f"{n_video} video, {n_image} image")
-
-    chosen = set(video_indexes(items, args.video))
-    if args.video and not chosen:
-        available = ", ".join(str(i) for i in video_indexes(items)) or "none"
-        print(f"  ! --video matched no video here (videos: {available})")
-    elif args.video and not args.list:
-        print(f"  selected video(s): {', '.join(str(i) for i in sorted(chosen))}")
-
-    trim_requested = args.start is not None or args.end is not None
-    if trim_requested and not args.list:
-        end_label = fmt_timestamp(args.end) if args.end is not None else "end"
-        print(f"  trim: {fmt_timestamp(args.start or 0.0)} - {end_label}")
+    chosen, trim_requested = announce_items(
+        items, args, media.get("code") or shortcode)
 
     saved = skipped = 0
 
@@ -663,14 +866,8 @@ def process_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
             continue
 
         dims = f"{video['width']}x{video['height']}" if video else "prog"
-        if args.name:
-            base = args.name
-            if len(chosen) > 1:
-                base = f"{base}_{idx:02d}"
-        else:
-            base = f"{username}_{shortcode}_{idx:02d}_{dims}"
-            if trim_requested:
-                base += trim_suffix(args.start, args.end)
+        base = output_stem(args, username, shortcode, idx, dims,
+                           chosen, trim_requested)
         final = os.path.join(args.output_dir, base + ".mp4")
         if os.path.exists(final) and not args.force:
             print(f"  [{idx}] exists, skipping: {base}.mp4")
@@ -695,38 +892,12 @@ def process_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
         # Threads DASH renditions are VP9-in-MP4, which QuickTime and Safari
         # refuse to open. Re-encode to H.264 unless the user asked for a
         # straight copy (VLC/IINA users, or to keep the original bitstream).
-        # A trim is folded into that encode so the cut lands on an exact frame;
-        # --copy keeps the bitstream and falls back to a keyframe-aligned remux.
         source_codec = (video or {}).get("codec", "")
         needs_h264 = not args.copy and (source_codec.startswith("vp09")
                                         or trim_requested)
-        trim_applied = False
-        if needs_h264 or args.h264:
-            if needs_h264:
-                print("    encoding H.264 (QuickTime-compatible)...")
-            produced = transcode_h264(final, final + ".tmp.mp4",
-                                      crf=args.crf, preset=args.preset,
-                                      keep_audio=not args.no_audio,
-                                      start=args.start, end=args.end)
-            if produced != final and os.path.exists(produced):
-                os.replace(produced, final)
-            trim_applied = trim_requested
-        elif args.no_audio and not video:
-            # A progressive MP4 carries its audio inside the same file, so it
-            # has to be remuxed out; DASH video renditions are already silent.
-            print("    stripping audio...")
-            produced = strip_audio(final, final + ".tmp.mp4",
-                                   start=args.start, end=args.end)
-            if produced != final and os.path.exists(produced):
-                os.replace(produced, final)
-            trim_applied = trim_requested
-
-        if trim_requested and not trim_applied:
-            print("    trimming (stream copy, cuts land on keyframes)...")
-            produced = remux(final, final + ".tmp.mp4",
-                             start=args.start, end=args.end)
-            if produced != final and os.path.exists(produced):
-                os.replace(produced, final)
+        finish_video(final, args, trim_requested,
+                     has_audio=bool(audio) or video is None,
+                     force_h264=needs_h264)
 
         size = os.path.getsize(final)
         print(f"    saved {final} ({human(size)})")
@@ -734,6 +905,110 @@ def process_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
 
     print()
     return saved, skipped
+
+
+def process_x_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
+    """Download one public X (Twitter) post. Returns (saved, skipped)."""
+    print(f"-> {url}")
+    tweet_id = x_status_id(url)
+    if not tweet_id:
+        raise PostError("not an X post link - expected .../status/<id>")
+    tweet = fetch_x_post(tweet_id, cookie_header)
+    screen_name = str((tweet.get("user") or {}).get("screen_name") or "x")
+    username = safe(screen_name)
+    items = x_media_items(tweet)
+    if not items:
+        raise PostError("no media in this X post (deleted, private, or text-only)")
+    print(f"  resolved: https://x.com/{screen_name}/status/{tweet_id}")
+
+    chosen, trim_requested = announce_items(
+        items, args, f"{tweet_id} (@{screen_name})")
+
+    saved = skipped = 0
+
+    for idx, item in enumerate(items, 1):
+        if not has_video(item):
+            if not args.images:
+                continue
+            img = best_image(item)
+            if not img:
+                continue
+            name = f"{username}_{tweet_id}_{idx:02d}.jpg"
+            dest = os.path.join(args.output_dir, name)
+            if os.path.exists(dest) and not args.force:
+                print(f"  [{idx}] image exists, skipping")
+                skipped += 1
+                continue
+            print(f"  [{idx}] image {img['width']}x{img['height']}")
+            download(img["url"], dest, label=name,
+                     cookie_header=cookie_header, referer="https://x.com/")
+            print(f"    saved {dest}")
+            saved += 1
+            continue
+
+        if idx not in chosen:
+            continue
+
+        variants = item.get("video_versions") or []
+        video = best_rendition(variants, args.max_height)
+        hls_url = item.get("hls_url")
+        if video:
+            dims = (f"{video['width']}x{video['height']}"
+                    if video["width"] and video["height"] else "mp4")
+            label = (f"MP4 {video['width']}x{video['height']} "
+                     f"@ {video['bandwidth'] // 1000} kb/s")
+            src_url = video["url"]
+        elif hls_url:
+            orig_w = item.get("original_width")
+            orig_h = item.get("original_height")
+            dims = f"{orig_w}x{orig_h}" if orig_w and orig_h else "hls"
+            label = f"HLS {dims}" if dims != "hls" else "HLS"
+            src_url = hls_url
+        else:
+            continue
+
+        if args.list:
+            print(f"  [{idx}] video <- {label}")
+            for r in variants:
+                print(f"        {r['width']:>5}x{r['height']:<5} "
+                      f"{r['bandwidth'] // 1000:>5} kb/s  {r['codec']}")
+            if hls_url and not variants:
+                print(f"        (HLS only) {hls_url[:80]}...")
+            continue
+
+        base = output_stem(args, username, tweet_id, idx, dims,
+                           chosen, trim_requested)
+        final = os.path.join(args.output_dir, base + ".mp4")
+        if os.path.exists(final) and not args.force:
+            print(f"  [{idx}] exists, skipping: {base}.mp4")
+            skipped += 1
+            continue
+
+        print(f"  [{idx}] video <- {label}")
+        if video:
+            v_tmp = os.path.join(args.output_dir, base + ".video.mp4")
+            download(src_url, v_tmp, label=base, cookie_header=cookie_header,
+                     referer="https://x.com/")
+            os.replace(v_tmp, final)
+        else:
+            download_hls(src_url, final, label=base)
+
+        finish_video(final, args, trim_requested,
+                     has_audio=item.get("type") != "animated_gif")
+
+        size = os.path.getsize(final)
+        print(f"    saved {final} ({human(size)})")
+        saved += 1
+
+    print()
+    return saved, skipped
+
+
+def process_post(url: str, args, cookie_header: str | None) -> tuple[int, int]:
+    """Download one post from whichever platform the URL points at."""
+    if is_x_url(url):
+        return process_x_post(url, args, cookie_header)
+    return process_threads_post(url, args, cookie_header)
 
 
 def _setup_console() -> None:
@@ -748,9 +1023,9 @@ def _setup_console() -> None:
 def main(argv: list[str] | None = None) -> int:
     _setup_console()
     ap = argparse.ArgumentParser(
-        description="Download Threads videos in the best available quality. "
-                    "Accepts any number of post links.")
-    ap.add_argument("urls", nargs="*", help="post or /share/ links")
+        description="Download Threads and X (Twitter) videos in the best "
+                    "available quality. Accepts any number of post links.")
+    ap.add_argument("urls", nargs="*", help="Threads post/share or X post links")
     ap.add_argument("-f", "--file", action="append", metavar="FILE",
                     help="read links from a file, one per line ('-' for stdin)")
     ap.add_argument("-o", "--output-dir", default=".", help="where to save (default: .)")
@@ -767,13 +1042,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--end", type=_timestamp_arg, metavar="TIME",
                     help="trim to this timestamp (same formats as --start)")
     ap.add_argument("--list", action="store_true", help="only list renditions")
-    ap.add_argument("--images", action="store_true", help="also download carousel images")
+    ap.add_argument("--images", action="store_true",
+                    help="also download images in a carousel or X post")
     ap.add_argument("--force", action="store_true",
                     help="re-download even if the file already exists")
     ap.add_argument("--h264", action="store_true",
-                    help="force H.264 re-encode (default when the source is VP9)")
+                    help="force an H.264 re-encode")
     ap.add_argument("--copy", action="store_true",
-                    help="keep the original VP9 bitstream (VLC/IINA only, faster)")
+                    help="Threads: keep the original VP9 bitstream "
+                         "(VLC/IINA only, faster)")
     ap.add_argument("--no-audio", action="store_true",
                     help="video only: skip the audio track (silent, smaller)")
     ap.add_argument("--crf", type=int, default=15,
@@ -781,8 +1058,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preset", default="slow",
                     help="x264 speed/efficiency preset (default: slow; use veryslow for max)")
     ap.add_argument("--progressive", action="store_true",
-                    help="skip DASH and take the player's MP4 (usually lower res)")
-    ap.add_argument("--cookies", metavar="FILE", help="Netscape cookies.txt")
+                    help="Threads: skip DASH and take the player's MP4 "
+                         "(usually lower res)")
+    ap.add_argument("--cookies", metavar="FILE",
+                    help="Netscape cookies.txt (Threads private posts)")
     ap.add_argument("--cookie", metavar="STRING", help='raw "k=v; k2=v2" header')
     ap.add_argument("--cookies-from-browser", metavar="BROWSER",
                     help="chrome|firefox|safari|edge|brave|arc (needs browser_cookie3)")
@@ -817,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
 
     saved = skipped = 0
     failures: list[tuple[str, str]] = []
-    seen_codes: set[str] = set()
+    seen_posts: set[str] = set()
     for i, url in enumerate(urls, 1):
         if len(urls) > 1:
             print(f"[{i}/{len(urls)}]")
@@ -825,14 +1104,12 @@ def main(argv: list[str] | None = None) -> int:
             # Resolve first so a /share/ link and the post URL it points to
             # are recognised as the same post.
             page_url = resolve_post_url(url, cookie_header)
-            code_match = re.search(r"/post/([A-Za-z0-9_-]+)", page_url)
-            if code_match:
-                code = code_match.group(1)
-                if code in seen_codes:
-                    print(f"-> {url}\n  duplicate of {code}, skipping\n")
-                    skipped += 1
-                    continue
-                seen_codes.add(code)
+            key = post_identity(page_url)
+            if key in seen_posts:
+                print(f"-> {url}\n  duplicate, skipping\n")
+                skipped += 1
+                continue
+            seen_posts.add(key)
 
             got, skip = process_post(page_url, args, cookie_header)
             saved += got

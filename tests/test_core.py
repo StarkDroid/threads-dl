@@ -41,6 +41,33 @@ def ssr(*nodes):
     return [{"require": [{"__bbox": {"result": {"data": n}}}]} for n in nodes]
 
 
+X_TWEET = {
+    "__typename": "Tweet",
+    "id_str": "999",
+    "user": {"screen_name": "tester"},
+    "mediaDetails": [
+        {
+            "type": "video",
+            "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+            "original_info": {"width": 1920, "height": 1080},
+            "video_info": {"variants": [
+                {"content_type": "application/x-mpegURL",
+                 "url": "https://video.twimg.com/x/pl/master.m3u8"},
+                {"content_type": "video/mp4", "bitrate": 256000,
+                 "url": "https://video.twimg.com/x/vid/avc1/480x270/a.mp4"},
+                {"content_type": "video/mp4", "bitrate": 2176000,
+                 "url": "https://video.twimg.com/x/vid/avc1/1280x720/b.mp4"},
+            ]},
+        },
+        {
+            "type": "photo",
+            "media_url_https": "https://pbs.twimg.com/media/p.jpg",
+            "original_info": {"width": 1200, "height": 900},
+        },
+    ],
+}
+
+
 class MpdTests(unittest.TestCase):
     def test_groups_by_kind_and_unescapes_url(self):
         plan = tdl.parse_mpd(MPD)
@@ -289,6 +316,170 @@ class NameTests(unittest.TestCase):
             with self.subTest(spec=spec):
                 with self.assertRaises(ValueError):
                     tdl.output_base(spec)
+
+
+class PlatformTests(unittest.TestCase):
+    def test_is_x_url(self):
+        for url in ("https://x.com/a/status/1",
+                    "http://www.twitter.com/a/status/1",
+                    "https://mobile.x.com/a/status/1"):
+            with self.subTest(url=url):
+                self.assertTrue(tdl.is_x_url(url))
+        self.assertFalse(tdl.is_x_url("https://www.threads.com/@a/post/AAA"))
+
+    def test_x_status_id(self):
+        self.assertEqual(
+            tdl.x_status_id("https://x.com/a/status/123?s=20"), "123")
+        self.assertEqual(
+            tdl.x_status_id("https://twitter.com/i/web/status/456"), "456")
+        self.assertIsNone(tdl.x_status_id("https://x.com/a"))
+
+    def test_post_identity(self):
+        self.assertEqual(
+            tdl.post_identity("https://x.com/a/status/123"), "x:123")
+        self.assertEqual(
+            tdl.post_identity("https://www.threads.com/@a/post/ABC"),
+            "threads:ABC")
+
+    def test_collect_urls_dedupes_x_hosts(self):
+        args = SimpleNamespace(
+            urls=["x.com/a/status/123", "https://twitter.com/b/status/123?s=20"],
+            file=None)
+        self.assertEqual(tdl.collect_urls(args),
+                         ["https://x.com/a/status/123"])
+
+    def test_process_post_dispatches_by_platform(self):
+        with mock.patch.object(tdl, "process_x_post", return_value=(1, 0)) as x, \
+                mock.patch.object(tdl, "process_threads_post") as threads:
+            self.assertEqual(
+                tdl.process_post("https://x.com/a/status/1", None, None), (1, 0))
+        x.assert_called_once()
+        threads.assert_not_called()
+
+
+class XTests(unittest.TestCase):
+    def test_x_media_items_normalizes_video_and_photo(self):
+        items = tdl.x_media_items(X_TWEET)
+        self.assertEqual(len(items), 2)
+        video, photo = items
+        self.assertEqual(video["hls_url"],
+                         "https://video.twimg.com/x/pl/master.m3u8")
+        self.assertEqual(len(video["video_versions"]), 2)
+        best = tdl.best_rendition(video["video_versions"], None)
+        self.assertEqual((best["width"], best["height"]), (1280, 720))
+        capped = tdl.best_rendition(video["video_versions"], 300)
+        self.assertEqual((capped["width"], capped["height"]), (480, 270))
+        self.assertEqual(photo["image_versions2"]["candidates"][0]["url"],
+                         "https://pbs.twimg.com/media/p.jpg?name=orig")
+
+    def test_x_image_url_upgrades_existing_size(self):
+        self.assertEqual(
+            tdl.x_image_url("https://pbs.twimg.com/media/p.jpg?format=jpg&name=small"),
+            "https://pbs.twimg.com/media/p.jpg?format=jpg&name=orig")
+
+    def test_hls_only_video_is_kept_as_fallback(self):
+        tweet = {"mediaDetails": [{
+            "type": "video",
+            "original_info": {"width": 1280, "height": 720},
+            "video_info": {"variants": [{
+                "content_type": "application/x-mpegURL",
+                "url": "https://video.twimg.com/x/pl/master.m3u8",
+            }]},
+        }]}
+        items = tdl.x_media_items(tweet)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(tdl.has_video(items[0]))
+        self.assertEqual(items[0]["video_versions"], [])
+        self.assertEqual(items[0]["hls_url"],
+                         "https://video.twimg.com/x/pl/master.m3u8")
+
+    def test_hls_only_download_uses_ffmpeg_path(self):
+        tweet = {"id_str": "999", "user": {"screen_name": "tester"},
+                 "mediaDetails": [{
+                     "type": "video",
+                     "original_info": {"width": 1280, "height": 720},
+                     "video_info": {"variants": [{
+                         "content_type": "application/x-mpegURL",
+                         "url": "https://video.twimg.com/x/pl/master.m3u8",
+                     }]},
+                 }]}
+
+        def fake_hls(url, dest, label=""):
+            with open(dest, "wb") as fh:
+                fh.write(b"x")
+            return dest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._args(tmp)
+            with mock.patch.object(tdl, "fetch_x_post", return_value=tweet), \
+                    mock.patch.object(tdl, "download_hls",
+                                      side_effect=fake_hls) as hls:
+                saved, _ = tdl.process_x_post(
+                    "https://x.com/tester/status/999", args, None)
+            files = os.listdir(tmp)
+        self.assertEqual(saved, 1)
+        self.assertEqual(files, ["tester_999_01_1280x720.mp4"])
+        self.assertEqual(hls.call_args[0][0],
+                         "https://video.twimg.com/x/pl/master.m3u8")
+
+    def _args(self, tmp, **overrides):
+        values = dict(
+            output_dir=tmp, images=False, video=None, list=False, force=False,
+            name=None, start=None, end=None, no_audio=False, copy=True,
+            h264=False, crf=15, preset="slow", max_height=None,
+            progressive=False,
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    def _run(self, tmp, **overrides):
+        args = self._args(tmp, **overrides)
+        calls = []
+
+        def fake_download(url, dest, label="", cookie_header=None,
+                          referer=None):
+            calls.append(url)
+            with open(dest, "wb") as fh:
+                fh.write(b"x")
+            return dest
+
+        with mock.patch.object(tdl, "fetch_x_post", return_value=X_TWEET), \
+                mock.patch.object(tdl, "download", side_effect=fake_download):
+            saved, skipped = tdl.process_x_post(
+                "https://x.com/tester/status/999", args, None)
+        return saved, skipped, calls, sorted(os.listdir(tmp))
+
+    def test_downloads_best_mp4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, skipped, calls, files = self._run(tmp)
+        self.assertEqual((saved, skipped), (1, 0))
+        self.assertEqual(files, ["tester_999_01_1280x720.mp4"])
+        self.assertIn("1280x720/b.mp4", calls[0])
+
+    def test_max_height_selects_smaller_variant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, calls, files = self._run(tmp, max_height=300)
+        self.assertEqual(files, ["tester_999_01_480x270.mp4"])
+        self.assertIn("480x270/a.mp4", calls[0])
+
+    def test_custom_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, _, files = self._run(tmp, name="clip")
+        self.assertEqual(files, ["clip.mp4"])
+
+    def test_images_are_downloaded_on_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, _, calls, files = self._run(tmp, images=True)
+        self.assertEqual(saved, 2)
+        self.assertEqual(files, ["tester_999_01_1280x720.mp4",
+                                 "tester_999_02.jpg"])
+        self.assertIn("name=orig", calls[1])
+
+    def test_trim_is_forwarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(tdl, "finish_video") as finish:
+                self._run(tmp, start=1, end=3, copy=False)
+        self.assertTrue(finish.call_args[0][2])
 
 
 class InputTests(unittest.TestCase):

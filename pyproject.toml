@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "threads-dl"
 dynamic = ["version"]
-description = "Download Threads videos in the highest quality the platform serves (DASH renditions, H.264 output, batch support)."
+description = "Download Threads and X (Twitter) videos in the highest quality the platform serves (DASH/MP4 renditions, H.264 output, batch support)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { file = "LICENSE" }
 authors = [{ name = "Trishiraj" }]
-keywords = ["threads", "downloader", "video", "cli", "dash", "vp9", "h264"]
+keywords = ["threads", "twitter", "x", "downloader", "video", "cli", "dash", "vp9", "h264"]
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
