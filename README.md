@@ -30,7 +30,7 @@ The `<video>` element on a Threads post plays a **progressive MP4 that is often 
 
 `threads-dl` reads the manifest, sorts the renditions, and downloads the best one — video and audio as separate tracks, muxed with `ffmpeg`.
 
-X posts work the same way: the public embed payload exposes a ladder of MP4 renditions up to the original upload, and the tool takes the highest-bitrate one instead of whatever the player chose. Photos are fetched at their original size with `--images`.
+X posts work the same way: the public embed payload exposes a ladder of MP4 renditions up to the original upload, and the tool takes the highest-bitrate one instead of whatever the player chose. Image-only posts download their photos automatically; `--images` adds photos from posts that also contain video.
 
 It also handles the annoying parts:
 
@@ -38,6 +38,7 @@ It also handles the annoying parts:
 - the post data is only server-rendered when the request carries `Sec-Fetch-*` headers, so a plain `curl` just gets an empty JS shell
 - Threads serves VP9, which QuickTime and Safari cannot open, so output is re-encoded to H.264 by default
 - X videos are already H.264, so they are saved untouched unless you trim, drop audio, or ask for an encode
+- image-only posts download automatically at original size; `--images` adds images from posts that also contain video
 
 ## Install
 
@@ -103,7 +104,7 @@ git pull --ff-only
 To stay on a specific release instead of the tip of `main`, install its tag:
 
 ```bash
-pipx install --force "git+https://github.com/StarkDroid/threads-dl@v1.5.0"
+pipx install --force "git+https://github.com/StarkDroid/threads-dl@v1.6.0"
 ```
 
 Then confirm the version with `threads-dl --version`.
@@ -111,8 +112,8 @@ Then confirm the version with `threads-dl --version`.
 Maintainers cut a release by bumping `__version__` in `threads_dl.py`, committing, then tagging the version:
 
 ```bash
-git commit -am "chore: release v1.5.0"
-git tag -a v1.5.0 -m "v1.5.0"
+git commit -am "chore: release v1.6.0"
+git tag -a v1.6.0 -m "v1.6.0"
 git push origin main --tags
 ```
 
@@ -152,6 +153,9 @@ threads-dl URL --video 1,3-4
 
 # video only: skip the audio track entirely
 threads-dl URL --no-audio
+
+# image-only posts download automatically; this also adds images to video posts
+threads-dl URL --images
 
 # trim to a time range (SS, MM:SS or HH:MM:SS[.mmm])
 threads-dl URL --start 00:12 --end 00:34.5
@@ -194,7 +198,7 @@ For X the ladder is listed from the embed payload:
 | `--start TIME` | Trim from this timestamp (`SS`, `MM:SS` or `HH:MM:SS[.mmm]`) |
 | `--end TIME` | Trim to this timestamp (same formats as `--start`) |
 | `--list` | Print the available renditions and exit |
-| `--images` | Also download images in a carousel or X post |
+| `--images` | Also download original-size images when a post contains video (image-only posts are automatic) |
 | `--force` | Re-download even when the output file already exists |
 | `--h264` | Force an H.264 re-encode (already the default for Threads VP9 sources) |
 | `--copy` | Threads: keep the original VP9 bitstream — much faster, VLC/IINA only |
@@ -234,6 +238,8 @@ For Threads, because sizes are not the constraint here, the default encode is **
 
 If you want the original Threads bitstream exactly, byte for byte, use `--copy` — the file stays VP9 and needs VLC, IINA, mpv, or a browser to play. X downloads are already the original H.264 MP4, so no re-encode happens unless you trim or pass `--h264`.
 
+For images, Threads publishes several candidates per photo; `threads-dl` picks the one matching the original upload dimensions. X photos are requested with `name=orig`. Files keep their native extension (`.jpg`, `.png`, `.webp`), so nothing is re-encoded or converted to a smaller rendition.
+
 ## Output files
 
 ```
@@ -242,9 +248,9 @@ artha1335h3_DUdIwZsgduZ_01_1200x1600.mp4
 RikkiAje___2123666185245827287_01_1920x1080.mp4
 ```
 
-Carousel images and X photos become `<username>_<post-id>_<index>.jpg`. Existing files are skipped, so re-running the same command only fetches what is missing.
+Carousel images and X photos become `<username>_<post-id>_<index>.<ext>`, where the extension matches the source (`.jpg`, `.png`, or `.webp`). Existing files are skipped, so re-running the same command only fetches what is missing.
 
-Carousel items keep their post order in the `[N]` listing and in the filename index, so `--video 2` always means the second item and saves `..._02_...mp4`. Images are unaffected by `--video`; use `--images` to include them.
+Carousel items keep their post order in the `[N]` listing and in the filename index, so `--video 2` always means the second item and saves `..._02_...mp4`. Images are unaffected by `--video`; they download automatically in image-only posts and with `--images` in posts that also contain video.
 
 Trimmed files include the window in the name, e.g. `<username>_<post-id>_01_1080x1920_trim_12s-34.5s.mp4`, so different trims of the same post do not overwrite or skip each other. Trim windows apply to videos only; images are unaffected.
 

@@ -137,6 +137,26 @@ class MediaTests(unittest.TestCase):
         ]}}
         self.assertEqual(tdl.best_image(item)["url"], "big")
 
+    def test_best_image_prefers_original_dimensions(self):
+        item = {
+            "original_width": 1440,
+            "original_height": 1800,
+            "image_versions2": {"candidates": [
+                {"width": 2880, "height": 3600, "url": "upscaled"},
+                {"width": 1440, "height": 1800, "url": "original"},
+            ]},
+        }
+        self.assertEqual(tdl.best_image(item)["url"], "original")
+
+    def test_image_extension_preserves_native_format(self):
+        self.assertEqual(tdl.image_extension("https://cdn/x.webp"), ".webp")
+        self.assertEqual(tdl.image_extension("https://cdn/x.JPG?stp=1"), ".jpg")
+        self.assertEqual(tdl.image_extension("https://cdn/x.jpeg"), ".jpg")
+        self.assertEqual(
+            tdl.image_extension("https://pbs.twimg.com/media/x?format=png&name=orig"),
+            ".png")
+        self.assertEqual(tdl.image_extension("https://cdn/x"), ".jpg")
+
 
 class SelectionTests(unittest.TestCase):
     def test_single_number(self):
@@ -191,12 +211,13 @@ class AudioTests(unittest.TestCase):
         self.assertIn("-an", cmd)
         self.assertIn("-c", cmd)
 
-    def _run_post(self, no_audio, name=None, start=None, end=None, items=None):
+    def _run_post(self, no_audio, name=None, start=None, end=None, items=None,
+                  images=False):
         items = items or [{"pk": "1", "video_dash_manifest": MPD}]
         page = '<script type="application/json">' + json.dumps(
             {"code": "AAA", "carousel_media": items}) + "</script>"
         args = SimpleNamespace(
-            output_dir=".", images=False, progressive=False, max_height=None,
+            output_dir=".", images=images, progressive=False, max_height=None,
             list=False, force=False, copy=False, h264=False, crf=15,
             preset="slow", video=None, no_audio=no_audio, start=start,
             end=end, name=name,
@@ -230,8 +251,12 @@ class AudioTests(unittest.TestCase):
                                       side_effect=fake_transcode):
                 saved, _ = tdl.process_post(url, args, None)
             files = sorted(os.listdir(tmp))
-            self.assertEqual(saved, len(items))
-            self.assertIn("v2.mp4", calls[0])
+            videos = len(tdl.video_indexes(items))
+            images = len(items) - videos
+            expected_images = images if (args.images or not videos) else 0
+            self.assertEqual(saved, videos + expected_images)
+            if videos:
+                self.assertIn("v2.mp4", calls[0])
         return calls, files
 
     def test_video_only_does_not_fetch_audio(self):
@@ -259,6 +284,32 @@ class AudioTests(unittest.TestCase):
         ]
         _, files = self._run_post(no_audio=True, name="myclip", items=items)
         self.assertEqual(files, ["myclip_01.mp4", "myclip_02.mp4"])
+
+    def test_threads_image_only_post_downloads_without_flag(self):
+        items = [{
+            "pk": "1",
+            "image_versions2": {"candidates": [{
+                "width": 100, "height": 100,
+                "url": "https://cdn.example/pic.webp",
+            }]},
+        }]
+        calls, files = self._run_post(no_audio=True, items=items)
+        self.assertEqual(calls, ["https://cdn.example/pic.webp"])
+        self.assertEqual(files, ["u_AAA_01.webp"])
+
+    def test_mixed_post_needs_images_flag(self):
+        items = [
+            {"pk": "1", "video_dash_manifest": MPD},
+            {"pk": "2", "image_versions2": {"candidates": [{
+                "width": 100, "height": 100,
+                "url": "https://cdn.example/pic.webp",
+            }]}},
+        ]
+        _, files = self._run_post(no_audio=True, items=items)
+        self.assertEqual(files, ["u_AAA_01_1200x1600.mp4"])
+        _, files = self._run_post(no_audio=True, items=items, images=True)
+        self.assertEqual(files, ["u_AAA_01_1200x1600.mp4",
+                                 "u_AAA_02.webp"])
 
 
 class TrimTests(unittest.TestCase):
@@ -421,6 +472,34 @@ class XTests(unittest.TestCase):
         self.assertEqual(files, ["tester_999_01_1280x720.mp4"])
         self.assertEqual(hls.call_args[0][0],
                          "https://video.twimg.com/x/pl/master.m3u8")
+
+    def test_png_photo_keeps_native_extension(self):
+        tweet = {
+            "id_str": "999",
+            "user": {"screen_name": "tester"},
+            "mediaDetails": [{
+                "type": "photo",
+                "media_url_https": "https://pbs.twimg.com/media/p.png",
+                "original_info": {"width": 100, "height": 100},
+            }],
+        }
+
+        def fake_download(url, dest, label="", cookie_header=None,
+                          referer=None):
+            with open(dest, "wb") as fh:
+                fh.write(b"x")
+            return dest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._args(tmp)
+            with mock.patch.object(tdl, "fetch_x_post", return_value=tweet), \
+                    mock.patch.object(tdl, "download",
+                                      side_effect=fake_download):
+                saved, _ = tdl.process_x_post(
+                    "https://x.com/tester/status/999", args, None)
+            files = os.listdir(tmp)
+        self.assertEqual(saved, 1)
+        self.assertEqual(files, ["tester_999_01.png"])
 
     def _args(self, tmp, **overrides):
         values = dict(

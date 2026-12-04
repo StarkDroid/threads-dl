@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "threads-dl"
 dynamic = ["version"]
-description = "Download Threads and X (Twitter) videos in the highest quality the platform serves (DASH/MP4 renditions, H.264 output, batch support)."
+description = "Download Threads and X (Twitter) videos and images in the highest quality the platform serves (DASH/MP4 renditions, H.264 output, batch support)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { file = "LICENSE" }

@@ -7,8 +7,9 @@ usually up to the original upload resolution. This tool reads that manifest and
 takes the top rendition instead of whatever the player picked.
 
 X: the public embed payload lists MP4 renditions up to the original upload
-(plus HLS as a fallback), so the highest-bitrate MP4 is selected. Photos are
-fetched at original size with --images.
+(plus HLS as a fallback), so the highest-bitrate MP4 is selected. Image-only
+posts are downloaded automatically at original size; --images adds images from
+posts that also contain video.
 
 Threads ships VP9, which QuickTime and Safari cannot open, so output is
 re-encoded to H.264 at CRF 15 by default (visually lossless; use --copy to keep
@@ -31,7 +32,7 @@ Usage:
     threads-dl URL --no-audio             # video only: skip the audio track
     threads-dl URL --start 00:12 --end 00:34   # trim to a time range
     threads-dl URL --name myclip           # save as myclip.mp4
-    threads-dl URL --images               # also grab images in a carousel
+    threads-dl URL --images               # add images to video posts
     threads-dl URL --cookies-from-browser chrome   # private/login-only posts
     threads-dl URL --force                # re-download even if already saved
 """
@@ -51,7 +52,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -305,7 +306,31 @@ def best_image(item: dict) -> dict | None:
     cands = (item.get("image_versions2") or {}).get("candidates") or []
     if not cands:
         return None
+    orig_w, orig_h = item.get("original_width"), item.get("original_height")
+    if orig_w and orig_h:
+        originals = [c for c in cands
+                     if c.get("width") == orig_w and c.get("height") == orig_h]
+        if originals:
+            return max(originals,
+                       key=lambda c: c.get("width", 0) * c.get("height", 0))
     return max(cands, key=lambda c: (c.get("width", 0) * c.get("height", 0)))
+
+
+def image_extension(url: str) -> str:
+    """File extension for an image URL, preserving the native format."""
+    path = url.split("#", 1)[0].split("?", 1)[0]
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        return ".jpg" if ext == ".jpeg" else ext
+    query = url.split("?", 1)[1] if "?" in url else ""
+    match = re.search(r"(?:^|&)format=([A-Za-z0-9]+)", query)
+    if match:
+        fmt = match.group(1).lower()
+        if fmt == "jpeg":
+            fmt = "jpg"
+        if fmt in ("jpg", "png", "webp", "gif"):
+            return f".{fmt}"
+    return ".jpg"
 
 
 def x_variant_dims(url: str, original: dict | None = None) -> tuple[int, int]:
@@ -815,17 +840,19 @@ def process_threads_post(url: str, args, cookie_header: str | None) -> tuple[int
 
     chosen, trim_requested = announce_items(
         items, args, media.get("code") or shortcode)
+    auto_images = not video_indexes(items)
 
     saved = skipped = 0
 
     for idx, item in enumerate(items, 1):
         if not has_video(item):
-            if not args.images:
+            if not (args.images or auto_images):
                 continue
             img = best_image(item)
             if not img:
                 continue
-            name = f"{username}_{shortcode}_{idx:02d}.jpg"
+            name = (f"{username}_{shortcode}_{idx:02d}"
+                    f"{image_extension(img['url'])}")
             dest = os.path.join(args.output_dir, name)
             if os.path.exists(dest) and not args.force:
                 print(f"  [{idx}] image exists, skipping")
@@ -923,17 +950,19 @@ def process_x_post(url: str, args, cookie_header: str | None) -> tuple[int, int]
 
     chosen, trim_requested = announce_items(
         items, args, f"{tweet_id} (@{screen_name})")
+    auto_images = not video_indexes(items)
 
     saved = skipped = 0
 
     for idx, item in enumerate(items, 1):
         if not has_video(item):
-            if not args.images:
+            if not (args.images or auto_images):
                 continue
             img = best_image(item)
             if not img:
                 continue
-            name = f"{username}_{tweet_id}_{idx:02d}.jpg"
+            name = (f"{username}_{tweet_id}_{idx:02d}"
+                    f"{image_extension(img['url'])}")
             dest = os.path.join(args.output_dir, name)
             if os.path.exists(dest) and not args.force:
                 print(f"  [{idx}] image exists, skipping")
@@ -1043,7 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="trim to this timestamp (same formats as --start)")
     ap.add_argument("--list", action="store_true", help="only list renditions")
     ap.add_argument("--images", action="store_true",
-                    help="also download images in a carousel or X post")
+                    help="also download original-size images in video posts")
     ap.add_argument("--force", action="store_true",
                     help="re-download even if the file already exists")
     ap.add_argument("--h264", action="store_true",
