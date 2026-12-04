@@ -32,7 +32,8 @@ Usage:
     threads-dl URL --no-audio             # video only: skip the audio track
     threads-dl URL --start 00:12 --end 00:34   # trim to a time range
     threads-dl URL --name myclip           # save as myclip.mp4
-    threads-dl URL --images               # add images to video posts
+    threads-dl URL --images               # all images; automatic for image-only posts
+    threads-dl URL --images 2,3-4         # only those image positions
     threads-dl URL --cookies-from-browser chrome   # private/login-only posts
     threads-dl URL --force                # re-download even if already saved
 """
@@ -52,7 +53,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -694,6 +695,21 @@ def _selection_arg(spec: str) -> set[int]:
     return parsed
 
 
+def _images_arg(spec: str):
+    """--images value: True for 'all', otherwise a set of item positions."""
+    if spec.strip().lower() in ("all", "*"):
+        return True
+    try:
+        return parse_selection(spec)
+    except ValueError as exc:
+        # With nargs="?" a URL immediately after --images is swallowed as the
+        # value; main() moves it back to the positional list.
+        if re.search(r"https?://|(?:^|\.)(?:threads|x|twitter)\.com/",
+                     spec, re.I):
+            return spec
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def parse_timestamp(spec: str) -> float:
     """Parse 'SS', 'MM:SS' or 'HH:MM:SS[.mmm]' into seconds."""
     parts = spec.strip().split(":")
@@ -777,6 +793,27 @@ def output_stem(args, username: str, shortcode: str, idx: int, dims: str,
     return base
 
 
+def choose_images(items: list[dict], args) -> set[int]:
+    """Image item indexes to download, based on --images and the post content."""
+    image_indexes = [i for i, item in enumerate(items, 1)
+                     if not has_video(item) and best_image(item)]
+    choice = getattr(args, "images", None)
+    if args.list and not isinstance(choice, set):
+        return set(image_indexes)
+    if choice is True or choice == "all":
+        return set(image_indexes)
+    if isinstance(choice, set):
+        chosen = {i for i in image_indexes if i in choice}
+        if not chosen:
+            available = ", ".join(str(i) for i in image_indexes) or "none"
+            print(f"  ! --images matched no image here (images: {available})")
+        elif not args.list:
+            print(f"  selected image(s): {', '.join(str(i) for i in sorted(chosen))}")
+        return chosen
+    # Image-only posts download automatically; mixed posts need --images.
+    return set(image_indexes) if not video_indexes(items) else set()
+
+
 def _name_arg(name: str) -> str:
     try:
         return output_base(name)
@@ -840,16 +877,20 @@ def process_threads_post(url: str, args, cookie_header: str | None) -> tuple[int
 
     chosen, trim_requested = announce_items(
         items, args, media.get("code") or shortcode)
-    auto_images = not video_indexes(items)
+    chosen_images = choose_images(items, args)
 
     saved = skipped = 0
 
     for idx, item in enumerate(items, 1):
         if not has_video(item):
-            if not (args.images or auto_images):
+            if idx not in chosen_images:
                 continue
             img = best_image(item)
             if not img:
+                continue
+            if args.list:
+                print(f"  [{idx}] image {img['width']}x{img['height']} "
+                      f"{image_extension(img['url'])}")
                 continue
             name = (f"{username}_{shortcode}_{idx:02d}"
                     f"{image_extension(img['url'])}")
@@ -950,16 +991,20 @@ def process_x_post(url: str, args, cookie_header: str | None) -> tuple[int, int]
 
     chosen, trim_requested = announce_items(
         items, args, f"{tweet_id} (@{screen_name})")
-    auto_images = not video_indexes(items)
+    chosen_images = choose_images(items, args)
 
     saved = skipped = 0
 
     for idx, item in enumerate(items, 1):
         if not has_video(item):
-            if not (args.images or auto_images):
+            if idx not in chosen_images:
                 continue
             img = best_image(item)
             if not img:
+                continue
+            if args.list:
+                print(f"  [{idx}] image {img['width']}x{img['height']} "
+                      f"{image_extension(img['url'])}")
                 continue
             name = (f"{username}_{tweet_id}_{idx:02d}"
                     f"{image_extension(img['url'])}")
@@ -1070,9 +1115,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="trim from this timestamp (SS, MM:SS or HH:MM:SS[.mmm])")
     ap.add_argument("--end", type=_timestamp_arg, metavar="TIME",
                     help="trim to this timestamp (same formats as --start)")
-    ap.add_argument("--list", action="store_true", help="only list renditions")
-    ap.add_argument("--images", action="store_true",
-                    help="also download original-size images in video posts")
+    ap.add_argument("--list", action="store_true",
+                    help="only list video/image renditions")
+    ap.add_argument("--images", nargs="?", const=True, default=None,
+                    type=_images_arg, metavar="N[,N...]",
+                    help="download all images, or only the listed [N] positions "
+                         "(image-only posts are automatic)")
     ap.add_argument("--force", action="store_true",
                     help="re-download even if the file already exists")
     ap.add_argument("--h264", action="store_true",
@@ -1097,6 +1145,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-V", "--version", action="version",
                     version=f"threads-dl {__version__}")
     args = ap.parse_args(argv)
+
+    if isinstance(args.images, str):
+        if re.search(r"https?://|(?:^|\.)(?:threads|x|twitter)\.com/",
+                     args.images, re.I):
+            # --images swallowed the next positional URL; put it back.
+            args.urls.insert(0, args.images)
+            args.images = True
+        else:
+            ap.error(f"invalid --images value: {args.images!r}")
 
     if args.start is not None and args.end is not None and args.end <= args.start:
         ap.error("--end must be after --start")

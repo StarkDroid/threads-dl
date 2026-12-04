@@ -104,7 +104,7 @@ git pull --ff-only
 To stay on a specific release instead of the tip of `main`, install its tag:
 
 ```bash
-pipx install --force "git+https://github.com/StarkDroid/threads-dl@v1.6.0"
+pipx install --force "git+https://github.com/StarkDroid/threads-dl@v1.7.0"
 ```
 
 Then confirm the version with `threads-dl --version`.
@@ -112,8 +112,8 @@ Then confirm the version with `threads-dl --version`.
 Maintainers cut a release by bumping `__version__` in `threads_dl.py`, committing, then tagging the version:
 
 ```bash
-git commit -am "chore: release v1.6.0"
-git tag -a v1.6.0 -m "v1.6.0"
+git commit -am "chore: release v1.7.0"
+git tag -a v1.7.0 -m "v1.7.0"
 git push origin main --tags
 ```
 
@@ -157,6 +157,9 @@ threads-dl URL --no-audio
 # image-only posts download automatically; this also adds images to video posts
 threads-dl URL --images
 
+# or only chosen image positions (same [N] numbering as --video/--list)
+threads-dl URL --images 2,3-4
+
 # trim to a time range (SS, MM:SS or HH:MM:SS[.mmm])
 threads-dl URL --start 00:12 --end 00:34.5
 
@@ -197,8 +200,8 @@ For X the ladder is listed from the embed payload:
 | `--video N[,N...]` | Download only these videos, by the `[N]` number shown by `--list` (`2`, `1,3-4`). Applies to every post in a batch |
 | `--start TIME` | Trim from this timestamp (`SS`, `MM:SS` or `HH:MM:SS[.mmm]`) |
 | `--end TIME` | Trim to this timestamp (same formats as `--start`) |
-| `--list` | Print the available renditions and exit |
-| `--images` | Also download original-size images when a post contains video (image-only posts are automatic) |
+| `--list` | Print the available video and image renditions and exit |
+| `--images [N...]` | Download all images, or only the listed `[N]` positions (`--images 2,3-4`). Image-only posts are automatic |
 | `--force` | Re-download even when the output file already exists |
 | `--h264` | Force an H.264 re-encode (already the default for Threads VP9 sources) |
 | `--copy` | Threads: keep the original VP9 bitstream — much faster, VLC/IINA only |
@@ -250,7 +253,7 @@ RikkiAje___2123666185245827287_01_1920x1080.mp4
 
 Carousel images and X photos become `<username>_<post-id>_<index>.<ext>`, where the extension matches the source (`.jpg`, `.png`, or `.webp`). Existing files are skipped, so re-running the same command only fetches what is missing.
 
-Carousel items keep their post order in the `[N]` listing and in the filename index, so `--video 2` always means the second item and saves `..._02_...mp4`. Images are unaffected by `--video`; they download automatically in image-only posts and with `--images` in posts that also contain video.
+Carousel items keep their post order in the `[N]` listing and in the filename index, so `--video 2` always means the second item and saves `..._02_...mp4`. Images are unaffected by `--video`; they download automatically in image-only posts and with `--images` in posts that also contain video. Use `--images 2,3` to keep only those image positions, and `--list` to inspect them.
 
 Trimmed files include the window in the name, e.g. `<username>_<post-id>_01_1080x1920_trim_12s-34.5s.mp4`, so different trims of the same post do not overwrite or skip each other. Trim windows apply to videos only; images are unaffected.
 

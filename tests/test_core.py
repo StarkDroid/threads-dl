@@ -253,7 +253,16 @@ class AudioTests(unittest.TestCase):
             files = sorted(os.listdir(tmp))
             videos = len(tdl.video_indexes(items))
             images = len(items) - videos
-            expected_images = images if (args.images or not videos) else 0
+            if isinstance(args.images, set):
+                expected_images = sum(
+                    1 for i, item in enumerate(items, 1)
+                    if not tdl.has_video(item) and i in args.images)
+            elif args.images is True or args.images == "all":
+                expected_images = images
+            elif not videos:
+                expected_images = images
+            else:
+                expected_images = 0
             self.assertEqual(saved, videos + expected_images)
             if videos:
                 self.assertIn("v2.mp4", calls[0])
@@ -310,6 +319,57 @@ class AudioTests(unittest.TestCase):
         _, files = self._run_post(no_audio=True, items=items, images=True)
         self.assertEqual(files, ["u_AAA_01_1200x1600.mp4",
                                  "u_AAA_02.webp"])
+
+    def test_image_selection_downloads_only_chosen(self):
+        def image(url):
+            return {"image_versions2": {"candidates": [{
+                "width": 100, "height": 100, "url": url,
+            }]}}
+
+        items = [
+            {"pk": "1", "video_dash_manifest": MPD},
+            {"pk": "2", **image("https://cdn.example/one.jpg")},
+            {"pk": "3", **image("https://cdn.example/two.webp")},
+            {"pk": "4", **image("https://cdn.example/three.jpg")},
+        ]
+        _, files = self._run_post(no_audio=True, items=items,
+                                  images={2, 3})
+        self.assertEqual(files, ["u_AAA_01_1200x1600.mp4",
+                                 "u_AAA_02.jpg",
+                                 "u_AAA_03.webp"])
+
+
+class ImageSelectionTests(unittest.TestCase):
+    def _image(self, url="https://cdn.example/pic.jpg"):
+        return {"image_versions2": {"candidates": [{
+            "width": 100, "height": 100, "url": url,
+        }]}}
+
+    def _args(self, images):
+        return SimpleNamespace(images=images, list=False)
+
+    def test_image_argument_accepts_selection_or_all(self):
+        self.assertEqual(tdl._images_arg("2,3-4"), {2, 3, 4})
+        self.assertIs(tdl._images_arg("all"), True)
+        self.assertIs(tdl._images_arg("*"), True)
+
+    def test_image_only_post_selects_all_by_default(self):
+        items = [self._image(), self._image()]
+        self.assertEqual(tdl.choose_images(items, self._args(None)), {1, 2})
+
+    def test_mixed_post_requires_images_flag(self):
+        items = [{"video_dash_manifest": MPD}, self._image()]
+        self.assertEqual(tdl.choose_images(items, self._args(None)), set())
+        self.assertEqual(tdl.choose_images(items, self._args(True)), {2})
+
+    def test_list_includes_images_without_flag(self):
+        items = [{"video_dash_manifest": MPD}, self._image()]
+        args = SimpleNamespace(images=None, list=True)
+        self.assertEqual(tdl.choose_images(items, args), {2})
+
+    def test_explicit_selection_filters_images(self):
+        items = [{"video_dash_manifest": MPD}, self._image(), self._image()]
+        self.assertEqual(tdl.choose_images(items, self._args({3})), {3})
 
 
 class TrimTests(unittest.TestCase):
@@ -612,6 +672,25 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             tdl.main(["https://www.threads.com/@a/post/AAA", "--video", "0"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_bad_image_selection_is_an_error(self):
+        with self.assertRaises(SystemExit) as ctx:
+            tdl.main(["https://www.threads.com/@a/post/AAA", "--images", "0"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_images_before_url_is_accepted(self):
+        with mock.patch.object(tdl, "process_post", return_value=(0, 0)) as proc:
+            code = tdl.main(["--images",
+                             "https://www.threads.com/@a/post/AAA"])
+        self.assertEqual(code, 0)
+        self.assertIs(proc.call_args[0][1].images, True)
+
+    def test_images_equals_selection_is_parsed(self):
+        with mock.patch.object(tdl, "process_post", return_value=(0, 0)) as proc:
+            code = tdl.main(["https://www.threads.com/@a/post/AAA",
+                             "--images=2,3,4"])
+        self.assertEqual(code, 0)
+        self.assertEqual(proc.call_args[0][1].images, {2, 3, 4})
 
     def test_bad_trim_window_is_an_error(self):
         with self.assertRaises(SystemExit) as ctx:
